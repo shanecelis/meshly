@@ -1,0 +1,16 @@
+[package]
+name = "meshly"
+version = "0.1.0"
+edition = "2024"
+default-run = "meshly"
+
+[dependencies]
+bevy = "0.18.0"
+bevy_geo_frames = { version = "0.1.0", path = "../elodin/libs/bevy_geo_frames" }
+bevy_panorbit_camera = "0.34.0"
+glam = "0.33.1"
+gltf = { version = "1.4.1", features = ["import"] }
+serde_json = "1.0.150"
+
+[patch.crates-io]
+map_3d = { git = "https://github.com/shanecelis/map_3d.git", branch = "feat/sphere" }
