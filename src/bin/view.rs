@@ -44,11 +44,16 @@ struct ViewerAsset {
     scene_index: usize,
 }
 
+#[derive(Debug, Clone, Resource)]
+struct ViewerOptions {
+    axes_as_child: bool,
+}
+
 fn main() {
-    let path = match env::args_os().nth(1).map(PathBuf::from) {
-        Some(path) => path,
-        None => {
-            eprintln!("usage: cargo run --bin view -- <path-to-file.glb>");
+    let (path, options) = match parse_args() {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("{message}");
             std::process::exit(1);
         }
     };
@@ -97,14 +102,51 @@ fn main() {
             file_name,
             scene_index: bounded_scene.scene_index,
         })
+        .insert_resource(options)
         .add_plugins(DefaultPlugins.set(AssetPlugin {
             file_path: asset_dir.to_string_lossy().into_owned(),
             ..default()
         }))
+        .add_plugins(bevy_geo_frames::GeoFramePlugin {
+            origin: Some(bevy_geo_frames::GeoOrigin::new_from_degrees(0.0, 0.0, 0.0)),
+            ..default()
+        })
+        .add_plugins(bevy_inspector_egui::bevy_egui::EguiPlugin::default())
+        .add_plugins(bevy_inspector_egui::quick::WorldInspectorPlugin::new())
         .add_plugins(PanOrbitCameraPlugin)
         .add_systems(Startup, setup)
-        .add_systems(Update, draw_axes)
+        .add_systems(Update, draw_axes.run_if(axes_use_gizmos))
         .run();
+}
+
+fn parse_args() -> Result<(PathBuf, ViewerOptions), String> {
+    let mut raw_args = env::args_os();
+    raw_args.next();
+
+    let path = raw_args.next().map(PathBuf::from).ok_or_else(|| {
+        "usage: cargo run --bin view -- <path-to-file.glb> [--axes-child]".to_owned()
+    })?;
+
+    let mut options = ViewerOptions {
+        axes_as_child: false,
+    };
+
+    for arg in raw_args {
+        let flag = arg
+            .to_str()
+            .ok_or_else(|| "arguments must be valid UTF-8".to_owned())?;
+
+        match flag {
+            "--axes-child" => options.axes_as_child = true,
+            _ => return Err(format!("unknown option {flag}")),
+        }
+    }
+
+    Ok((path, options))
+}
+
+fn axes_use_gizmos(options: Res<ViewerOptions>) -> bool {
+    !options.axes_as_child
 }
 
 fn setup(
@@ -112,6 +154,10 @@ fn setup(
     asset_server: Res<AssetServer>,
     bounds: Res<Bounds>,
     asset: Res<ViewerAsset>,
+    options: Res<ViewerOptions>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    geo_context: Res<bevy_geo_frames::GeoContext>,
 ) {
     let bounds = *bounds;
     let center = bounds.center();
@@ -121,10 +167,27 @@ fn setup(
     let direction = Vec3::new(0.0, 0.0, 1.0).normalize();
     let camera_position = center + direction * distance;
 
-    commands.spawn(WorldAssetRoot(asset_server.load(
-        GltfAssetLabel::Scene(asset.scene_index).from_asset(asset.file_name.clone()))),
-    ).insert(bevy_geo_frames::GeoRotation::absolute(bevy_geo_frames::GeoFrame::ECEF, bevy::math::DQuat::IDENTITY));
+    let scene_root = commands
+        .spawn(SceneRoot(asset_server.load(
+            GltfAssetLabel::Scene(asset.scene_index).from_asset(asset.file_name.clone()),
+        )))
+        .insert(bevy_geo_frames::GeoRotation::absolute(
+            bevy_geo_frames::GeoFrame::ECEF,
+            bevy::math::DQuat::IDENTITY,
+        ))
+        .id();
 
+    if options.axes_as_child {
+        spawn_axis_children(
+            &mut commands,
+            scene_root,
+            bounds.radius().max(1.0) * 1.5,
+            &mut meshes,
+            &mut materials,
+        );
+    }
+
+    let t = Transform::from_translation(camera_position).looking_at(center, Vec3::Y);
     commands.spawn((
         Camera3d::default(),
         Projection::Perspective(PerspectiveProjection {
@@ -137,7 +200,8 @@ fn setup(
             brightness: 600.0,
             ..default()
         },
-        Transform::from_translation(camera_position).looking_at(center, Vec3::Y),
+        bevy_geo_frames::GeoPosition(bevy_geo_frames::GeoFrame::ECEF, bevy::math::DVec3::new(distance.into(), 0.0, 0.0)),
+        bevy_geo_frames::GeoRotation::from_bevy(bevy_geo_frames::GeoFrame::ECEF, t.rotation.as_dquat(), &geo_context),
         PanOrbitCamera {
             focus: center,
             radius: Some(distance),
@@ -176,6 +240,50 @@ fn draw_axes(mut gizmos: Gizmos, bounds: Res<Bounds>) {
         center + Vec3::Z * length,
         Color::srgb(0.0, 0.35, 1.0),
     );
+}
+
+fn spawn_axis_children(
+    commands: &mut Commands,
+    parent: Entity,
+    length: f32,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let line_radius = (length * 0.001).max(1.0);
+    let cylinder = meshes.add(Cylinder::new(line_radius, length));
+
+    let x_material = materials.add(axis_material(Color::srgb(1.0, 0.0, 0.0)));
+    let y_material = materials.add(axis_material(Color::srgb(0.0, 1.0, 0.0)));
+    let z_material = materials.add(axis_material(Color::srgb(0.0, 0.35, 1.0)));
+
+    commands.entity(parent).with_children(|parent| {
+        parent.spawn((
+            Mesh3d(cylinder.clone()),
+            MeshMaterial3d(x_material),
+            Transform::from_translation(Vec3::X * length * 0.5)
+                .with_rotation(Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2)),
+        ));
+        parent.spawn((
+            Mesh3d(cylinder.clone()),
+            MeshMaterial3d(y_material),
+            Transform::from_translation(Vec3::Y * length * 0.5),
+        ));
+        parent.spawn((
+            Mesh3d(cylinder),
+            MeshMaterial3d(z_material),
+            Transform::from_translation(Vec3::Z * length * 0.5)
+                .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+        ));
+    });
+}
+
+fn axis_material(color: Color) -> StandardMaterial {
+    StandardMaterial {
+        base_color: color,
+        emissive: color.into(),
+        unlit: true,
+        ..default()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
